@@ -45,6 +45,7 @@ class OrderViewSet(viewsets.ModelViewSet):
             customer_ip = forwarded_for.split(',')[0].strip() if forwarded_for else request.META.get('REMOTE_ADDR', '127.0.0.1')
 
             appointment_id = serializer.validated_data['appointment_id']
+            order_service = OrderService()
 
             # Reuse existing pending order for the same appointment instead of creating a duplicate.
             existing_order = Order.objects.filter(
@@ -54,12 +55,26 @@ class OrderViewSet(viewsets.ModelViewSet):
 
             if existing_order:
                 payment = getattr(existing_order, 'payment', None)
-                data = OrderSerializer(existing_order).data
                 payu_resp = (payment.payu_response or {}) if payment else {}
+                redirect_url = payu_resp.get('redirectUri')
+
+                # If we have a valid redirect URL reuse it; otherwise re-initiate payment
+                if redirect_url:
+                    data = OrderSerializer(existing_order).data
+                    data['redirect_url'] = redirect_url
+                    return Response(data, status=status.HTTP_200_OK)
+
+                # Re-initiate payment for existing order (previous attempt had no redirect)
+                new_payment = order_service.initiate_payment(
+                    existing_order, customer_ip=customer_ip,
+                    buyer_email=serializer.validated_data.get('buyer_email', ''),
+                    buyer_first_name=serializer.validated_data.get('buyer_first_name', ''),
+                    buyer_last_name=serializer.validated_data.get('buyer_last_name', ''),
+                )
+                data = OrderSerializer(existing_order).data
+                payu_resp = new_payment.payu_response or {}
                 data['redirect_url'] = payu_resp.get('redirectUri')
                 return Response(data, status=status.HTTP_200_OK)
-
-            order_service = OrderService()
             order = order_service.create_order(
                 appointment_id=appointment_id,
                 patient_id=serializer.validated_data['patient_id'],
@@ -68,7 +83,12 @@ class OrderViewSet(viewsets.ModelViewSet):
                 description=serializer.validated_data['description'],
             )
 
-            payment = order_service.initiate_payment(order, customer_ip=customer_ip)
+            payment = order_service.initiate_payment(
+                order, customer_ip=customer_ip,
+                buyer_email=serializer.validated_data.get('buyer_email', ''),
+                buyer_first_name=serializer.validated_data.get('buyer_first_name', ''),
+                buyer_last_name=serializer.validated_data.get('buyer_last_name', ''),
+            )
 
             response_serializer = OrderSerializer(order)
             data = response_serializer.data
@@ -211,11 +231,11 @@ def payu_webhook(request):
         request_body = request.body.decode('utf-8')
         webhook_data = json.loads(request_body)
 
-        # Weryfikacja sygnatury
+        # Weryfikacja sygnatury — pomijana w trybie DEBUG (lokalny dev bez publicznego URL)
         signature = request.headers.get('OpenPayU-Signature', '')
         payu_service = PayUService()
 
-        if not payu_service.verify_webhook_signature(request_body, signature):
+        if not settings.DEBUG and not payu_service.verify_webhook_signature(request_body, signature):
             logger.warning("Invalid webhook signature")
             return JsonResponse({'status': 'ERROR'}, status=status.HTTP_401_UNAUTHORIZED)
 
@@ -313,6 +333,84 @@ def refund_appointment(request):
     except Exception as e:
         logger.error(f"Refund by appointment {appointment_id} failed: {e}")
         return JsonResponse({'error': str(e)}, status=status.HTTP_502_BAD_GATEWAY)
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def create_order_with_token(request):
+    """POST /api/payments/orders/token/ - Create PayU order using Secure Form card token.
+
+    Accepts card_token from PayU JS SDK tokenize() — no redirect needed, payment
+    is processed inline and result returned immediately.
+    """
+    try:
+        data = json.loads(request.body.decode('utf-8'))
+    except json.JSONDecodeError:
+        return JsonResponse({'error': 'invalid json'}, status=400)
+
+    required = ['appointment_id', 'patient_id', 'amount', 'card_token']
+    for field in required:
+        if not data.get(field):
+            return JsonResponse({'error': f'{field} is required'}, status=400)
+
+    forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
+    customer_ip = forwarded_for.split(',')[0].strip() if forwarded_for else request.META.get('REMOTE_ADDR', '127.0.0.1')
+
+    try:
+        order_service = OrderService()
+        appointment_id = data['appointment_id']
+
+        existing_order = Order.objects.filter(
+            appointment_id=appointment_id,
+            status__in=['PENDING', 'RESERVED'],
+        ).select_related('payment').first()
+
+        if existing_order:
+            order = existing_order
+        else:
+            order = order_service.create_order(
+                appointment_id=appointment_id,
+                patient_id=data['patient_id'],
+                amount=data['amount'],
+                currency=data.get('currency', 'PLN'),
+                description=data.get('description', 'Wizyta lekarska'),
+            )
+
+        payu_service = PayUService()
+        payu_response = payu_service.create_order_with_token(
+            order, data['card_token'], customer_ip,
+            buyer_email=data.get('buyer_email', ''),
+            buyer_first_name=data.get('buyer_first_name', ''),
+            buyer_last_name=data.get('buyer_last_name', ''),
+        )
+
+        payu_order_id = payu_response.get('orderId')
+        order_status = payu_response.get('status', {}).get('statusCode', '')
+
+        payment, _ = Payment.objects.get_or_create(
+            order=order,
+            defaults={
+                'payu_order_id': payu_order_id,
+                'amount': order.amount,
+                'currency': order.currency,
+                'payu_status': 'PENDING',
+                'payu_response': payu_response,
+            }
+        )
+
+        if order_status == 'SUCCESS':
+            order_service.complete_payment(payment, payu_response)
+            return JsonResponse({'status': 'COMPLETED', 'order_id': str(order.id)})
+
+        return JsonResponse({
+            'status': order_status,
+            'order_id': str(order.id),
+            'payu_order_id': payu_order_id,
+        })
+
+    except Exception as e:
+        logger.error(f"create_order_with_token error: {e}")
+        return JsonResponse({'error': str(e)}, status=400)
 
 
 @require_http_methods(["GET"])

@@ -217,6 +217,7 @@ PAYU_BASE_URL = 'https://secure.snd.payu.com' if PAYU_SANDBOX_MODE else 'https:/
 
 # Application Configuration
 BASE_URL = os.getenv('BASE_URL', 'http://localhost:8000')
+FRONTEND_URL = os.getenv('FRONTEND_URL', 'http://localhost:3000')
 
 # Create logs directory if not exists
 os.makedirs(BASE_DIR / 'logs', exist_ok=True)

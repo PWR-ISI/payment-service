@@ -11,6 +11,9 @@ class CreateOrderSerializer(serializers.Serializer):
     amount = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=Decimal('0.01'))
     currency = serializers.CharField(max_length=3, default='PLN')
     description = serializers.CharField(max_length=255)
+    buyer_email = serializers.EmailField(required=False, default='')
+    buyer_first_name = serializers.CharField(max_length=100, required=False, default='')
+    buyer_last_name = serializers.CharField(max_length=100, required=False, default='')
 
     def validate_amount(self, value):
         if value <= 0:

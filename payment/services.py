@@ -1,5 +1,6 @@
 import logging
 import json
+import uuid
 import hashlib
 import requests
 import boto3
@@ -78,7 +79,8 @@ class PayUService:
             logger.error(f"Failed to get PayU access token: {str(e)}")
             raise Exception(f"PayU authentication failed: {str(e)}")
 
-    def create_order(self, order: Order, customer_ip: str = "127.0.0.1"):
+    def create_order(self, order: Order, customer_ip: str = "127.0.0.1",
+                     buyer_email: str = "", buyer_first_name: str = "", buyer_last_name: str = ""):
         """Stworzenie zamówienia w PayU"""
         access_token = self.get_access_token()
 
@@ -88,24 +90,30 @@ class PayUService:
             'Content-Type': 'application/json',
         }
 
+        amount_grosz = int(Decimal(str(order.amount)) * 100)
         payload = {
             "notifyUrl": f"{settings.BASE_URL}/api/payments/webhook",
+            "continueUrl": f"{settings.FRONTEND_URL}/payment/return",
             "customerIp": customer_ip,
             "merchantPosId": self.merchant_id,
             "description": order.description,
             "currencyCode": order.currency,
-            "totalAmount": int(order.amount * 100),  # PayU oczekuje kwoty w groszach
+            "totalAmount": amount_grosz,
             "buyer": {
-                "customerId": str(order.patient_id),
+                "email": buyer_email or f"patient-{order.patient_id}@isi.local",
+                "firstName": buyer_first_name or "Pacjent",
+                "lastName": buyer_last_name or "ISI",
+                "language": "pl",
             },
             "products": [
                 {
                     "name": order.description,
-                    "unitPrice": int(order.amount * 100),
+                    "unitPrice": amount_grosz,
                     "quantity": 1,
                 }
             ],
-            "extOrderId": str(order.id),  # Unikalny ID zamówienia w naszym systemie
+            # Unique per attempt — PayU rejects duplicate extOrderId across requests
+            "extOrderId": f"{order.id}-{uuid.uuid4().hex[:8]}",
         }
 
         try:
@@ -113,6 +121,7 @@ class PayUService:
             response = requests.post(url, json=payload, headers=headers, timeout=10, allow_redirects=False)
 
             if response.status_code not in (200, 201, 302):
+                logger.error(f"PayU order error {response.status_code}: {response.text}")
                 response.raise_for_status()
 
             payu_response = response.json()
@@ -140,6 +149,61 @@ class PayUService:
         message = request_body + self.api_key
         computed_sig = hashlib.md5(message.encode()).hexdigest()
         return hmac.compare_digest(computed_sig, sig_value)
+
+    def create_order_with_token(self, order: Order, card_token: str, customer_ip: str = "127.0.0.1",
+                                buyer_email: str = "", buyer_first_name: str = "",
+                                buyer_last_name: str = ""):
+        """Create a PayU order using a card token from JS SDK Secure Form (no redirect needed)."""
+        access_token = self.get_access_token()
+
+        url = f"{self.base_url}/api/v2_1/orders"
+        headers = {
+            'Authorization': f'Bearer {access_token}',
+            'Content-Type': 'application/json',
+        }
+
+        amount_grosz = int(Decimal(str(order.amount)) * 100)
+        payload = {
+            "notifyUrl": f"{settings.BASE_URL}/api/payments/webhook",
+            "customerIp": customer_ip,
+            "merchantPosId": self.merchant_id,
+            "description": order.description,
+            "currencyCode": order.currency,
+            "totalAmount": amount_grosz,
+            "buyer": {
+                "email": buyer_email or f"patient-{order.patient_id}@isi.local",
+                "firstName": buyer_first_name or "Pacjent",
+                "lastName": buyer_last_name or "ISI",
+                "language": "pl",
+            },
+            "products": [
+                {
+                    "name": order.description,
+                    "unitPrice": amount_grosz,
+                    "quantity": 1,
+                }
+            ],
+            # Unique per attempt — PayU rejects duplicate extOrderId across requests
+            "extOrderId": f"{order.id}-{uuid.uuid4().hex[:8]}",
+            "payMethods": {
+                "payMethod": {
+                    "type": "CARD_TOKEN",
+                    "value": card_token,
+                }
+            },
+        }
+
+        try:
+            response = requests.post(url, json=payload, headers=headers, timeout=10, allow_redirects=False)
+            if response.status_code not in (200, 201, 302):
+                logger.error(f"PayU token order error {response.status_code}: {response.text}")
+                response.raise_for_status()
+            payu_response = response.json()
+            logger.info(f"PayU order with token created: {payu_response}")
+            return payu_response
+        except requests.RequestException as e:
+            logger.error(f"Failed to create PayU token order for {order.id}: {str(e)}")
+            raise Exception(f"PayU token order creation failed: {str(e)}")
 
     def refund_order(self, payment: Payment):
         """Zwrot pieniędzy w PayU"""
@@ -295,10 +359,16 @@ class OrderService:
         logger.info(f"Order created: {order.id}")
         return order
 
-    def initiate_payment(self, order: Order, customer_ip: str = "127.0.0.1"):
+    def initiate_payment(self, order: Order, customer_ip: str = "127.0.0.1",
+                         buyer_email: str = "", buyer_first_name: str = "", buyer_last_name: str = ""):
         """Inicjacja płatności w PayU"""
         try:
-            payu_response = self.payu_service.create_order(order, customer_ip=customer_ip)
+            payu_response = self.payu_service.create_order(
+                order, customer_ip=customer_ip,
+                buyer_email=buyer_email,
+                buyer_first_name=buyer_first_name,
+                buyer_last_name=buyer_last_name,
+            )
 
             payment = Payment.objects.create(
                 order=order,
