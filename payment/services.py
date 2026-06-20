@@ -13,6 +13,34 @@ import hmac
 logger = logging.getLogger(__name__)
 
 
+def publish_event(event_type: str, payload: dict):
+    """Publish a domain event to the shared SNS topic in the same envelope shape used by
+    the other services (schedule-service / notification-service consume it)."""
+    import uuid
+
+    topic = getattr(settings, "PAYMENT_SNS_TOPIC_ARN", "") or ""
+    if not topic:
+        logger.info("No PAYMENT_SNS_TOPIC_ARN configured; skipping event %s", event_type)
+        return
+    envelope = {
+        "event_type": event_type,
+        "event_id": str(uuid.uuid4()),
+        "occurred_at": timezone.now().isoformat(),
+        "payload": payload,
+    }
+    try:
+        # boto3 picks up AWS_ENDPOINT_URL (LocalStack) from the environment.
+        sns = boto3.client("sns", region_name=settings.AWS_REGION)
+        sns.publish(
+            TopicArn=topic,
+            Message=json.dumps(envelope),
+            MessageAttributes={"event_type": {"DataType": "String", "StringValue": event_type}},
+        )
+        logger.info("Published %s for %s", event_type, payload.get("appointment_id"))
+    except Exception as exc:  # noqa: BLE001 - event publish must not break the request
+        logger.error("Failed to publish %s: %s", event_type, exc)
+
+
 class PayUService:
     """Serwis do integracji z PayU API"""
 
@@ -337,8 +365,14 @@ class OrderService:
             details={'webhook_data': webhook_data},
         )
 
-        # Publikacja zdarzenia
+        # Publikacja zdarzenia (SQS legacy queue + SNS envelope for schedule/notification)
         self.sqs_service.publish_payment_success(payment)
+        publish_event("payment.succeeded", {
+            "appointment_id": str(payment.order.appointment_id),
+            "patient_id": str(payment.order.patient_id),
+            "payment_id": str(payment.id),
+            "order_id": str(payment.order.id),
+        })
 
         logger.info(f"Payment completed: {payment.id}")
 
@@ -371,8 +405,15 @@ class OrderService:
             details={'webhook_data': webhook_data, 'reason': reason},
         )
 
-        # Publikacja zdarzenia
+        # Publikacja zdarzenia (SQS legacy queue + SNS envelope for schedule/notification)
         self.sqs_service.publish_payment_failed(payment, reason)
+        publish_event("payment.failed", {
+            "appointment_id": str(payment.order.appointment_id),
+            "patient_id": str(payment.order.patient_id),
+            "payment_id": str(payment.id),
+            "order_id": str(payment.order.id),
+            "reason": reason,
+        })
 
         logger.info(f"Payment failed: {payment.id} - {reason}")
 

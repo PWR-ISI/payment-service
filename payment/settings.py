@@ -202,6 +202,11 @@ AWS_SECRET_ACCESS_KEY = os.getenv('AWS_SECRET_ACCESS_KEY')
 SQS_PAYMENT_SUCCESS_QUEUE_URL = os.getenv('AWS_SQS_PAYMENT_SUCCESS_QUEUE_URL')
 SQS_PAYMENT_FAILED_QUEUE_URL = os.getenv('AWS_SQS_PAYMENT_FAILED_QUEUE_URL')
 
+# SNS topic shared with schedule-/notification-service (payment.succeeded/failed/refunded).
+PAYMENT_SNS_TOPIC_ARN = os.getenv('PAYMENT_SNS_TOPIC_ARN', '')
+# Shared secret for trusted internal calls (e.g. refund from schedule-service).
+INTERNAL_SHARED_TOKEN = os.getenv('INTERNAL_SHARED_TOKEN', 'dev-internal-token')
+
 # PayU Configuration
 PAYU_MERCHANT_ID = os.getenv('PAYU_MERCHANT_ID')
 PAYU_API_KEY = os.getenv('PAYU_API_KEY')

@@ -9,7 +9,9 @@ from rest_framework.response import Response
 from rest_framework.exceptions import ValidationError, NotFound
 import json
 
-from .models import Order, Payment, AuditLog
+from django.conf import settings
+
+from .models import Order, Payment, AuditLog, PaymentStatus
 from .serializers import (
     CreateOrderSerializer,
     OrderSerializer,
@@ -17,7 +19,7 @@ from .serializers import (
     PayUWebhookSerializer,
     AuditLogSerializer,
 )
-from .services import OrderService, PayUService
+from .services import OrderService, PayUService, publish_event
 
 logger = logging.getLogger(__name__)
 
@@ -243,6 +245,60 @@ def payu_webhook(request):
     except Exception as e:
         logger.error(f"Webhook processing error: {str(e)}")
         return JsonResponse({'status': 'ERROR'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def refund_appointment(request):
+    """POST /api/payments/refund  {appointment_id}
+
+    Internal endpoint used by schedule-service when a *paid* visit is cancelled.
+    Finds the completed payment for the appointment's order and issues a PayU refund.
+    Authenticated with the shared internal token.
+    """
+    if request.headers.get('X-Internal-Token') != settings.INTERNAL_SHARED_TOKEN:
+        return JsonResponse({'error': 'forbidden'}, status=status.HTTP_403_FORBIDDEN)
+    try:
+        data = json.loads(request.body.decode('utf-8') or '{}')
+    except json.JSONDecodeError:
+        return JsonResponse({'error': 'invalid json'}, status=status.HTTP_400_BAD_REQUEST)
+
+    appointment_id = data.get('appointment_id')
+    if not appointment_id:
+        return JsonResponse({'error': 'appointment_id required'}, status=status.HTTP_400_BAD_REQUEST)
+
+    payment = (
+        Payment.objects.filter(order__appointment_id=appointment_id, payu_status='COMPLETED')
+        .order_by('-created_at')
+        .first()
+    )
+    if not payment:
+        return JsonResponse({'status': 'no completed payment to refund'})
+
+    try:
+        PayUService().refund_order(payment)
+        old_status = payment.payu_status
+        payment.payu_status = 'REFUNDED'
+        payment.save()
+        PaymentStatus.objects.create(
+            payment=payment, old_status=old_status, new_status='REFUNDED',
+            reason='Zwrot po anulowaniu wizyty',
+        )
+        AuditLog.objects.create(
+            action='PAYMENT_REFUND_INITIATED', actor_type='SYSTEM',
+            payment=payment, order=payment.order,
+            details={'appointment_id': str(appointment_id)},
+        )
+        publish_event('payment.refunded', {
+            'appointment_id': str(appointment_id),
+            'patient_id': str(payment.order.patient_id),
+            'payment_id': str(payment.id),
+            'order_id': str(payment.order.id),
+        })
+        return JsonResponse({'status': 'refund initiated'})
+    except Exception as e:
+        logger.error(f"Refund by appointment {appointment_id} failed: {e}")
+        return JsonResponse({'error': str(e)}, status=status.HTTP_502_BAD_GATEWAY)
 
 
 @require_http_methods(["GET"])
