@@ -44,9 +44,24 @@ class OrderViewSet(viewsets.ModelViewSet):
             forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
             customer_ip = forwarded_for.split(',')[0].strip() if forwarded_for else request.META.get('REMOTE_ADDR', '127.0.0.1')
 
+            appointment_id = serializer.validated_data['appointment_id']
+
+            # Reuse existing pending order for the same appointment instead of creating a duplicate.
+            existing_order = Order.objects.filter(
+                appointment_id=appointment_id,
+                status__in=['PENDING', 'RESERVED'],
+            ).select_related('payment').first()
+
+            if existing_order:
+                payment = getattr(existing_order, 'payment', None)
+                data = OrderSerializer(existing_order).data
+                payu_resp = (payment.payu_response or {}) if payment else {}
+                data['redirect_url'] = payu_resp.get('redirectUri')
+                return Response(data, status=status.HTTP_200_OK)
+
             order_service = OrderService()
             order = order_service.create_order(
-                appointment_id=serializer.validated_data['appointment_id'],
+                appointment_id=appointment_id,
                 patient_id=serializer.validated_data['patient_id'],
                 amount=serializer.validated_data['amount'],
                 currency=serializer.validated_data.get('currency', 'PLN'),
@@ -57,7 +72,6 @@ class OrderViewSet(viewsets.ModelViewSet):
 
             response_serializer = OrderSerializer(order)
             data = response_serializer.data
-            # Dołącz URL przekierowania do PayU, żeby frontend wiedział gdzie wysłać użytkownika
             payu_resp = payment.payu_response or {}
             data['redirect_url'] = payu_resp.get('redirectUri')
             return Response(data, status=status.HTTP_201_CREATED)
